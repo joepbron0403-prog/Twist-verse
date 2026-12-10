@@ -8,6 +8,7 @@ from lakekit import *
 from scipy.signal import butter, sosfilt
 
 TALES = "/home/claude/tales"
+SPEED = 1.06
 
 # ================================================================ props
 SKIN_PALE = "#c9dad6"
@@ -242,7 +243,11 @@ class Tale:
 
     def build_voice(self):
         mp = f"{self.out}/tts.json"
-        key = [repr(VOICES["V3"]), [list(l[1:]) if len(l) > 3 else [l[1]] for l in self.m.LINES]]
+        from hooks import HOOKS
+        self.HOOK = getattr(self.m, "HOOK", HOOKS.get(self.slug))
+        lines = list(self.m.LINES) + ([("hook", self.HOOK[0], self.HOOK[1])] if self.HOOK else [])
+        self.ALL = lines
+        key = ["v2", SPEED, repr(VOICES["V3"]), [list(l[1:]) if len(l) > 3 else [l[1]] for l in lines]]
         if os.path.exists(mp) and json.load(open(mp))["key"] == key:
             self.M = json.load(open(mp)); return
         from kokoro_onnx import Kokoro
@@ -250,12 +255,12 @@ class Tale:
         v = VOICES["V3"]
         narr = sum(K.get_voice_style(n) * w for n, w in v["mix"]).astype(np.float32)
         durs = []
-        for i, L_ in enumerate(self.m.LINES):
+        for i, L_ in enumerate(lines):
             opt = VOICE_OPTS.get(L_[3]) if len(L_) > 3 else None
             if opt:
                 s, sr = K.create(L_[1], voice=opt["voice"], speed=opt["speed"], lang="en-us")
             else:
-                s, sr = K.create(L_[1], voice=narr, speed=v["speed"], lang="en-us")
+                s, sr = K.create(L_[1], voice=narr, speed=SPEED, lang="en-us")
             s = np.asarray(s, np.float32)
             if opt and opt["kind"] == "distant":
                 s = sosfilt(butter(2, [350, 3400], "bandpass", fs=sr, output="sos"), s) * 1.6
@@ -279,26 +284,31 @@ class Tale:
         json.dump(self.M, open(mp, "w"))
 
     def timeline(self):
-        starts, t, prev = [], 0.5, None
-        for (sc, *_), d in zip(self.m.LINES, self.M["durs"]):
+        D = self.M["durs"]; nb = len(self.m.LINES)
+        self.HD = (D[nb] + 0.45) if self.HOOK else 0.0
+        t, prev, starts = self.HD + (0.12 if self.HOOK else 0.1), None, []
+        for (sc, *_), d in zip(self.m.LINES, D):
             if prev is not None:
-                t += 0.6 if sc != prev else 0.35
+                t += 0.32 if sc != prev else 0.16
             starts.append(t); t += d; prev = sc
         self.starts = starts
-        self.CARD_T = t + 0.6
-        self.TOTAL = self.CARD_T + 4.5
+        self.CARD_T = t + 0.25
+        self.TOTAL = self.CARD_T + 2.4
         scn = {}
         for i, L_ in enumerate(self.m.LINES):
-            scn.setdefault(L_[0], starts[i] - (0.3 if i else 0.5))
-        scn[min(scn)] = 0.0
+            scn.setdefault(L_[0], starts[i] - 0.25)
+        scn[min(scn)] = self.HD
         self.order = sorted(scn)
         self.span = {k: (scn[k], scn[self.order[j + 1]] if j + 1 < len(self.order) else self.TOTAL) for j, k in enumerate(self.order)}
+        def wl(txt, t0, d):
+            ws = txt.split(); wt = [len(w) + 1.5 for w in ws]; acc = t0; out = []
+            for w, x in zip(ws, wt):
+                dd = d * x / sum(wt); out.append((w, acc, acc + dd)); acc += dd
+            return out
         self.words = []
         for i, L_ in enumerate(self.m.LINES):
-            ws = L_[2].split(); wt = [len(w) + 1.5 for w in ws]; acc = starts[i]
-            for w, x in zip(ws, wt):
-                d = self.M["durs"][i] * x / sum(wt)
-                self.words.append((w, acc, acc + d)); acc += d
+            self.words += wl(L_[2], starts[i], D[i])
+        self.hwords = wl(self.HOOK[1], 0.05, D[nb]) if self.HOOK else []
 
     def ls(self, i):
         return self.starts[i]
@@ -308,6 +318,7 @@ class Tale:
 
     # ------------------------------------------------------------ overlays
     def tag(self, c, t):
+        return
         a = 1.0 - eio((t - 4.0) / 0.8)
         if a <= 0:
             return
@@ -322,34 +333,49 @@ class Tale:
         u = t - self.CARD_T
         if u < 0:
             return
-        a = eio(u / 0.4)
-        rect(c, 0, 0, W, H, P("#010409", 160 * a))
-        f = font(40)
-        s0 = self.m.TITLE.upper()
-        c.drawString(s0, W / 2 - f.measureText(s0) / 2, 600, f, P(self.acc, 230 * a))
+        a = eio(u / 0.25)
+        rect(c, 0, 0, W, H, P("#010409", 120 * a))
         q = self.m.QUESTION
-        f2 = font(84)
+        f2 = font(92)
         lines, cur = [], ""
         for w in q.split():
             test = (cur + " " + w).strip()
-            if f2.measureText(test) > W - 160 and cur:
+            if f2.measureText(test) > W - 140 and cur:
                 lines.append(cur); cur = w
             else:
                 cur = test
         lines.append(cur)
+        y0 = 760
         for i, ln in enumerate(lines):
-            b = eio((u - 0.2 - i * 0.12) / 0.35)
-            c.drawString(ln, W / 2 - f2.measureText(ln) / 2, 740 + i * 100 - 20 * (1 - b), f2, P("#ffffff", 255 * b))
-        b = eio((u - 0.8) / 0.4)
-        f3 = font(46); s1 = "TELL ME IN THE COMMENTS"
-        y3 = 760 + len(lines) * 100 + 40
-        rrect(c, W / 2 - f3.measureText(s1) / 2 - 40, y3 - 60, W / 2 + f3.measureText(s1) / 2 + 40, y3 + 26, 43, P(self.acc, 230 * b))
+            b = eio((u - i * 0.08) / 0.25)
+            c.drawString(ln, W / 2 - f2.measureText(ln) / 2 + 4, y0 + i * 108 + 6, f2, P("#000000", 160 * b, blur=8))
+            c.drawString(ln, W / 2 - f2.measureText(ln) / 2, y0 + i * 108 - 16 * (1 - b), f2, P("#ffffff", 255 * b))
+        b = eio((u - 0.35) / 0.3)
+        f3 = font(50); s1 = "COMMENT YOUR ANSWER"
+        y3 = y0 + len(lines) * 108 + 40
+        rrect(c, W / 2 - f3.measureText(s1) / 2 - 40, y3 - 62, W / 2 + f3.measureText(s1) / 2 + 40, y3 + 28, 45, P(self.acc, 235 * b))
         c.drawString(s1, W / 2 - f3.measureText(s1) / 2, y3, f3, P("#06101f", 255 * b))
-        f4 = font(30); s2 = "A NEW STORY EVERY DAY · FOLLOW"
-        c.drawString(s2, W / 2 - f4.measureText(s2) / 2, y3 + 90, f4, P("#cfe0ff", 220 * b))
+
+    def hook(self, c, t):
+        """cold open: the scariest moment first, punched in, with the hook line."""
+        k, lt = self.HOOK[2], self.HOOK[3]
+        c.save()
+        zb, cx, cy = (self.HOOK[4:7] if len(self.HOOK) > 4 else (1.0, W / 2, H / 2))
+        z = zb * (1.16 - 0.06 * eio(t / self.HD))
+        c.translate(W / 2, H / 2); c.scale(z, z); c.translate(-cx, -cy)
+        self.m.SCENES[k](c, lt + 0.5 * t, self.span[k][0] + lt + 0.5 * t, self)
+        c.restore()
+        vignette(c, 0.7)
+        captions(c, self.hwords, t, self.acc, y=getattr(self.m, "HOOK_Y", 430), size=84)
 
     def draw(self, c, t):
         XF = 0.5
+        if self.HOOK and t < self.HD:
+            self.hook(c, t)
+            u = (self.HD - t) / 0.12
+            if u < 1:
+                rect(c, 0, 0, W, H, P("#ffffff", 200 * (1 - u)))
+            return
         cur = max(k for k in self.order if self.span[k][0] <= t)
         self.m.SCENES[cur](c, t - self.span[cur][0], t, self)
         j = self.order.index(cur)
@@ -360,6 +386,8 @@ class Tale:
                 self.m.SCENES[prv](c, t - self.span[prv][0], t, self)
                 c.restore()
         vignette(c, 0.5)
+        if self.HOOK and t - self.HD < 0.2:
+            rect(c, 0, 0, W, H, P("#ffffff", 200 * (1 - (t - self.HD) / 0.2)))
         if t < self.CARD_T:
             y = getattr(self.m, "CAP_Y", {}).get(cur, 470)
             captions(c, self.words, t, self.acc, y=y)
@@ -370,7 +398,8 @@ class Tale:
     def mix(self):
         sr = self.M["sr"]; N = int(self.TOTAL * sr)
         v = np.zeros(N, np.float32)
-        for i, t0 in enumerate(self.starts):
+        st = list(self.starts) + ([0.05] if self.HOOK else [])
+        for i, t0 in enumerate(st):
             s, _ = sf.read(f"{self.out}/line{i:02d}.wav"); s = s.astype(np.float32)
             i0 = int(t0 * sr); v[i0:i0 + len(s)] += s[:N - i0]
         v = v / max(np.abs(v).max(), 1e-6) * 0.85
@@ -385,7 +414,11 @@ class Tale:
         elif amb == "under":
             fx += sosfilt(butter(2, 200, "lowpass", fs=sr, output="sos"), rng.normal(0, 1, N)) * 0.08
         for kind, tt in self.m.SFX(self):
-            sfx_event(fx, sr, rng, kind, tt, N)
+            if tt >= self.HD:
+                sfx_event(fx, sr, rng, kind, tt, N)
+        if self.HOOK:
+            sfx_event(fx, sr, rng, "swell", 0.0, N)
+            sfx_event(fx, sr, rng, "rewind", self.HD - 0.35, N)
         m = v + fx
         m /= max(np.abs(m).max(), 1e-6) / 0.92
         sf.write(f"{self.out}/mix.wav", m, sr)
@@ -444,6 +477,9 @@ def sfx_event(fx, sr, rng, kind, t, N):
     elif kind == "oars":
         n = int(0.35 * sr); xx = np.arange(n) / sr
         add(fx, burst(n, 300, 2000) * np.exp(-xx * 10), t, sr, 0.09)
+    elif kind == "rewind":
+        n = int(0.45 * sr); xx = np.arange(n) / sr
+        add(fx, burst(n, 600, 6000) * (xx / 0.45) ** 2 * 3, t, sr, 0.12)
     elif kind == "click":
         n = int(0.03 * sr); add(fx, rng.normal(0, 1, n) * np.exp(-np.arange(n) / sr * 200), t, sr, 0.25)
     elif kind == "whistle":
@@ -457,7 +493,7 @@ def main(mod):
     if cmd == "info":
         print(T.slug, round(T.TOTAL, 2), {k: (round(a, 1), round(b, 1)) for k, (a, b) in T.span.items()})
     elif cmd == "stills":
-        ts = [float(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [T.span[k][0] + (T.span[k][1] - T.span[k][0]) * 0.6 for k in T.order] + [T.CARD_T + 2.5]
+        ts = [float(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [0.8, T.HD - 0.3] + [T.span[k][0] + (T.span[k][1] - T.span[k][0]) * 0.6 for k in T.order] + [T.CARD_T + 1.5]
         T.stills(ts)
     elif cmd == "part":
         T.render_part(int(sys.argv[2]), int(sys.argv[3]))
